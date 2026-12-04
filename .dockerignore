@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+**/__pycache__
+**/*.pyc
+.coverage
+.coverage.*
+coverage.xml
+htmlcov
+build-info.txt
+tests
+ansible
+*.sln
+*.pyproj

@@ -1,0 +1,39 @@
+---
+- name: Deploy student-app on localhost
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    app_port: 18080
+
+  tasks:
+    - name: Check that image name is passed
+      ansible.builtin.assert:
+        that:
+          - image is defined
+          - image | length > 0
+        fail_msg: "Pass the image: -e image=student-app:TAG"
+
+    - name: Run student-app container
+      community.docker.docker_container:
+        name: student-app
+        image: "{{ image }}"
+        pull: false
+        state: started
+        restart_policy: unless-stopped
+        published_ports:
+          - "127.0.0.1:{{ app_port }}:8080"
+
+    - name: Wait for /health
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ app_port }}/health"
+        status_code: 200
+        return_content: true
+      register: health
+      until: >-
+        health.status == 200 and
+        health.json is defined and
+        health.json.status == 'ok'
+      retries: 15
+      delay: 2

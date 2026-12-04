@@ -2,84 +2,125 @@ pipeline {
     agent any
 
     parameters {
-        string(name: 'REPO_URL',
-               defaultValue: 'https://github.com/sdasdxcz12ds/cicd-demo-app.git',
-               description: 'HTTPS-ссылка на репозиторий (Fork)')
-        string(name: 'GIT_BRANCH',
-               defaultValue: 'master',
-               description: 'Ветка для сборки')
-        booleanParam(name: 'RUN_TESTS',
-                     defaultValue: true,
-                     description: 'Выполнять unit-тесты')
+        string(name: 'REPO_URL', defaultValue: 'https://github.com/sdasdxcz12ds/cicd-demo-app.git', description: 'URL своего Fork')
+        string(name: 'GIT_BRANCH', defaultValue: 'master', description: 'Ветка для Checkout')
+        booleanParam(name: 'RUN_TESTS', defaultValue: true, description: 'Запускать тесты')
+        booleanParam(name: 'DEPLOY', defaultValue: false, description: 'Разрешить локальный деплой')
+        string(name: 'APP_PORT', defaultValue: '18080', description: 'Порт хоста (1024-65535)')
+    }
+
+    options {
+        disableConcurrentBuilds()
+    }
+
+    environment {
+        LANG = 'C.UTF-8'
+        LC_ALL = 'C.UTF-8'
     }
 
     stages {
         stage('Checkout') {
             steps {
-                git url: params.REPO_URL, branch: params.GIT_BRANCH
+                deleteDir()
+                checkout([$class: 'GitSCM',
+                          branches: [[name: "refs/heads/${params.GIT_BRANCH}"]],
+                          userRemoteConfigs: [[url: params.REPO_URL]]])
                 script {
-                    env.COMMIT_SHA = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                    env.SHORT_SHA = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
                 }
-                echo "Ветка: ${params.GIT_BRANCH}"
-                echo "Полный SHA коммита: ${env.COMMIT_SHA}"
+                sh '''
+                    {
+                      echo "SHA=$(git rev-parse HEAD)"
+                      echo "BRANCH=$GIT_BRANCH"
+                      echo "BUILD_NUMBER=$BUILD_NUMBER"
+                    } | tee build-info.txt
+                '''
             }
         }
 
         stage('Validate') {
             steps {
+                script {
+                    if (!params.REPO_URL?.trim()) { error('REPO_URL пустой') }
+                    if (!params.GIT_BRANCH?.trim()) { error('GIT_BRANCH пустой') }
+
+                    def port = params.APP_PORT?.trim()
+                    if (!(port ==~ /[0-9]{4,5}/) || port.toInteger() < 1024 || port.toInteger() > 65535) {
+                        error("APP_PORT должен быть целым числом 1024-65535, получено: '${params.APP_PORT}'")
+                    }
+                    env.PORT = port
+
+                    if (params.DEPLOY && !params.RUN_TESTS) {
+                        error('Запрещено: DEPLOY=true при RUN_TESTS=false. Деплой без тестов не выполняется.')
+                    }
+
+                    ['src/calculator.py', 'src/server.py', 'tests', 'requirements.txt',
+                     'Dockerfile', '.dockerignore', 'ansible/deploy.yml'].each { f ->
+                        if (!fileExists(f)) { error("Не найден обязательный файл: ${f}") }
+                    }
+                }
+            }
+        }
+
+        stage('Lint') {
+            steps {
                 sh '''
-                    set -e
-                    for f in README.md requirements.txt; do
-                        [ -f "$f" ] || { echo "ОШИБКА: нет файла $f"; exit 1; }
-                    done
-                    for d in src tests; do
-                        [ -d "$d" ] || { echo "ОШИБКА: нет каталога $d"; exit 1; }
-                    done
-                    echo "Структура проекта в порядке"
+                    python3 -m venv .venv
+                    .venv/bin/pip install -q -r requirements.txt
+                    .venv/bin/flake8 src tests
                 '''
             }
         }
 
         stage('Test') {
-            when {
-                expression { return params.RUN_TESTS }
-            }
-            steps {
-                sh 'python3 -m unittest discover -s tests -v'
-            }
-        }
-
-        stage('Build') {
+            when { expression { params.RUN_TESTS } }
             steps {
                 sh '''
-                    set -e
-                    rm -f app.tar.gz
-                    {
-                        echo "Build number: ${BUILD_NUMBER}"
-                        echo "Commit SHA: ${COMMIT_SHA}"
-                    } > build-info.txt
-                    tar -czf /tmp/app-${BUILD_NUMBER}.tar.gz \
-                        --exclude=.git --exclude=app.tar.gz \
-                        src tests README.md requirements.txt build-info.txt
-                    mv /tmp/app-${BUILD_NUMBER}.tar.gz app.tar.gz
-                    tar -tzf app.tar.gz
+                    .venv/bin/coverage run -m unittest discover -s tests -v
+                    .venv/bin/coverage report
+                    .venv/bin/coverage xml -o coverage.xml
                 '''
             }
         }
 
-        stage('Archive') {
+        stage('Build Image') {
             steps {
-                archiveArtifacts artifacts: 'app.tar.gz', fingerprint: true
+                script {
+                    env.IMAGE = "student-app:${env.BUILD_NUMBER}-${env.SHORT_SHA}"
+                }
+                sh '''
+                    docker build -t "$IMAGE" .
+                    echo "IMAGE=$IMAGE" | tee -a build-info.txt
+                '''
+            }
+        }
+
+        stage('Deploy') {
+            when { expression { params.DEPLOY } }
+            steps {
+                sh '''
+                    ansible-playbook --syntax-check ansible/deploy.yml
+                    ansible-playbook ansible/deploy.yml -e "image=$IMAGE" -e "app_port=$PORT"
+                '''
+            }
+        }
+
+        stage('Verify') {
+            when { expression { params.DEPLOY } }
+            steps {
+                sh '''
+                    response=$(curl --fail --silent --show-error "http://127.0.0.1:$PORT/health")
+                    echo "$response"
+                    echo "$response" | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin) != {"status": "ok"})'
+                '''
             }
         }
     }
 
     post {
-        success {
-            echo "Сборка #${env.BUILD_NUMBER} завершилась УСПЕШНО"
-        }
-        failure {
-            echo "Сборка #${env.BUILD_NUMBER} завершилась НЕУСПЕШНО"
+        always {
+            archiveArtifacts artifacts: 'build-info.txt, coverage.xml', allowEmptyArchive: true
+            echo "Итоговый статус: ${currentBuild.currentResult}"
         }
     }
 }

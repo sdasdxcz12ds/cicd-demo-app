@@ -111,4 +111,28 @@ Freelance Software & Systems Developer | Technical Writer
 
 ## 📚 License
 
-This project is licensed under the MIT License – see the `LICENSE` file for details.
+This project is licensed under the MIT License – see the `LICENSE` file for details.## Локальный CI/CD: Jenkins, Docker, Ansible
+
+Тесты:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python3 -m unittest discover -s tests -v
+coverage run -m unittest discover -s tests && coverage xml -o coverage.xml
+flake8 src tests
+```
+
+Docker и Ansible:
+
+```bash
+docker build -t student-app:manual .
+ansible-playbook ansible/deploy.yml -e image=student-app:manual -e app_port=18080
+```
+
+HTTP-сервис: http://127.0.0.1:18080/health
+
+Остановить и удалить: `docker stop student-app && docker rm student-app`
+
+SSH не нужен: Ansible работает с `connection: local` и обращается к Docker
+через локальный сокет. Идемпотентность: повторный запуск даёт `changed=0`.
